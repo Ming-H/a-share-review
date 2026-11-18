@@ -39,6 +39,7 @@ ROOT = os.path.dirname(HERE)
 sys.path.insert(0, HERE)
 import data  # noqa: E402
 import charts  # noqa: E402
+import profile  # noqa: E402  (v3.2 买方画像: 大单结构+席位打标)
 
 WATCHLIST = os.path.join(ROOT, "watchlist.json")
 OUTROOT = os.path.join(ROOT, "outputs")
@@ -49,6 +50,97 @@ PASS_LINE = 40.0  # 静水增速线(E1预警用)
 
 
 # ---------------- watchlist ----------------
+
+# ---------------- 模块四B: 公告雷达(重点标的, 2026-11-05 移植自 h1-monitor watch_radar) ----------------
+
+# 程序性公告: 只列出不解读(标题党噪音, watch_radar 实测经验)
+ANN_ROUTINE = ("董事会决议", "监事会", "股东大会", "年度报告", "季度报告", "半年度报告",
+               "摘要", "更正", "补充公告", "独立董事", "审计委员会", "召开", "投票",
+               "网上说明会", "公司章程", "取消", "延期", "工商变更", "募集资金存放",
+               "专项意见", "中介机构", "持续督导")
+# 关键公告: 下载 PDF 供 Claude 解读
+ANN_KEY = ("业绩预告", "业绩快报", "预增", "预减", "预亏", "扭亏", "重大合同", "中标",
+           "回购", "增持", "减持", "质押", "解除质押", "停牌", "复牌", "立案", "问询",
+           "监管", "警示", "辞职", "离职", "聘任", "定增", "向特定对象发行", "配股",
+           "可转债", "分红", "派息", "股权激励", "收购", "出售", "转让", "投资协议",
+           "战略合作", "重大事项", "停产", "事故", "诉讼", "仲裁", "冻结", "业绩修正",
+           # v3.6 通用渠道扩展: 调研纪要与说明会从"程序性"升级为关键公告(下PDF解读)
+           "投资者关系活动记录", "业绩说明会", "路演")
+ANN_PDF_CAP = 6   # 单日最多下 PDF 解读的公告数(防素材包爆炸)
+
+
+def announcement_radar(stocks, outdir, days=2):
+    """重点标的公告雷达: 昨今(days=2)新公告 -> 关键词分级(关键下PDF/程序性只列) ->
+    渲染 ⟦CLAUDE⟧ 解读占位 + PDF 文本落 ann_texts.md(素材包, 不进正稿)。
+    seen 按 pdf_url 跨日去重(outputs/ann_seen.json), 同一公告只解读一次。
+    -> (section_lines, 新公告数, 带PDF数)。"""
+    # v3.5: seen 落盘改为"发布时合并"(outdir/ann_pending.json), 草稿运行不再永久烧掉公告;
+    # 同日本目录 pending 也计入已见(幂等), 全局账本只在 publish 成功后更新
+    seen_fp = os.path.join(OUTROOT, "ann_seen.json")
+    pend_fp = os.path.join(outdir, "ann_pending.json")
+    seen = {}
+    for fp in (seen_fp, pend_fp):
+        if os.path.exists(fp):
+            try:
+                seen.update(json.load(open(fp, encoding="utf-8")))
+            except Exception:
+                pass
+    L = ["## 三、公告解读（关注标的 %d 只 · 巨潮）" % len(stocks),
+         "> 窗口: 近%d日新公告 | 关键公告带解读, 程序性只列 | 同一公告跨日只解读一次" % days, ""]
+    texts, n_new, n_pdf = [], 0, 0
+    for s in stocks:
+        code = str(s.get("code")).split(".")[0]
+        name = s.get("name") or code
+        try:
+            anns = data.announcements_recent(code, days=days, limit=15)
+        except Exception:
+            anns = []
+        new = [a for a in anns if a.get("pdf_url") and a["pdf_url"] not in seen]
+        for a in new:
+            seen[a["pdf_url"]] = {"stock": code, "date": a["date"], "title": a["title"][:60]}
+        if not new:
+            continue
+        n_new += len(new)
+        cost = s.get("cost")
+        L.append("- **%s(%s)**（%s, %d 条新公告）：" % (name, code, "持仓" if cost else "观察", len(new)))
+        _today = datetime.date.today().isoformat()
+
+        def _dtxt(a):
+            # v3.5.1: 巨潮晚间披露标记次日 → 显式标"⚑明日", 当晚即纳入解读
+            return "%s⚑明日" % a["date"][5:] if a.get("date", "") > _today else a["date"][5:]
+
+        for a in new:
+            # 判定: 命中关键关键词 -> 解读(标题同时含 摘要/更正/补充 的降级为程序性); 其余只列
+            is_key = any(k in a["title"] for k in ANN_KEY) and not any(
+                r in a["title"] for r in ("摘要", "更正", "补充"))
+            if is_key and n_pdf < ANN_PDF_CAP:
+                txt = data.ann_pdf_text(a["pdf_url"])
+                if txt:
+                    n_pdf += 1
+                    texts.append("## %s(%s)《%s》(%s)\n%s" % (name, code, a["title"], a["date"], txt))
+                    L.append("  - 《%s》(%s) ⟦CLAUDE: 公告解读——读同目录 ann_texts.md 对应段, "
+                             "结合该股(%s%s), 3行内答: ①说了什么(数字/条款) ②改变了什么(结合该股状态) "
+                             "③该盯什么; 无实质信息就一句话带过⟧"
+                             % (a["title"][:44], _dtxt(a), "持仓成本%s" % cost if cost else "观察组",
+                                (" 触发位" + str(s.get("trig"))) if s.get("trig") else ""))
+                else:
+                    L.append("  - 《%s》(%s) ⚠PDF下载失败(链接见巨潮)" % (a["title"][:44], _dtxt(a)))
+            else:
+                L.append("  - 《%s》(%s) — 程序性" % (a["title"][:44], _dtxt(a)))
+        L.append("")
+    if n_new == 0:
+        L.append("近%d日重点标的无新公告。" % days)
+        L.append("")
+    # 素材落盘(不进正稿) + seen 台账
+    if texts:
+        open(os.path.join(outdir, "ann_texts.md"), "w", encoding="utf-8").write(
+            "# 公告原文素材(解读用, 不进正稿)\n\n" + "\n\n---\n\n".join(texts) + "\n")
+    try:
+        json.dump(seen, open(pend_fp, "w", encoding="utf-8"), ensure_ascii=False, indent=1)
+    except Exception:
+        pass
+    return L, n_new, n_pdf
+
 
 def load_watchlist():
     if os.path.exists(WATCHLIST):
@@ -174,6 +266,7 @@ def build(args):
     for _old in _glob.glob(os.path.join(outdir, "chart*.png")):
         os.remove(_old)
     lines, imgs = [], []
+    fig_no = 0          # v3: 全局自增图号(图缺失跳号, 防锚点碰撞)
 
     # ===== 模块一 市场总览 =====
     try:
@@ -206,8 +299,7 @@ def build(args):
     if amt_series:
         amt_series[-1]["amount_state"] = amt_state
 
-    lines += ["# %s A股复盘" % cn_date(trade_date), ""]
-    lines += ["## 一、市场总览", "",
+    lines += ["## 一、大盘", "", "### 1.1 指数与量能", "",
               "| 指数 | 收盘 | 涨跌幅 |",
               "|---|---:|---:|"]
     for x in ov:
@@ -229,7 +321,6 @@ def build(args):
     if amt5:
         amt_txt += "，%s(5日均量{:,.0f}亿)".format(round(amt5)) % amt_state
     lines += ["", amt_txt + " | " + br_txt + " | " + m_txt, ""]
-    lines += ["〖图1〗近10日两市成交额(沪+深综)与上证走势", ""]
     if len(amt_series) >= 5 and sh_rows:
         n = min(len(amt_series), 10)
         dates = [x["date"][5:] for x in amt_series[-n:]]
@@ -238,16 +329,39 @@ def build(args):
         try:
             p = charts.chart_volume(dates, [x["amount_yi"] for x in amt_series[-n:]], closes,
                                     os.path.join(outdir, "chart1_volume.png"))
-            imgs.append((p, "〖图1〗"))
+            fig_no += 1
+            imgs.append((p, "〖图%d〗" % fig_no))
+            lines += ["〖图%d〗近10日两市成交额(沪+深综)与上证走势" % fig_no, ""]
         except Exception:
-            lines.append("(图1生成失败)")
             degraded.append("图1")
     else:
-        lines.append("(图1数据不足)")
         degraded.append("图1数据")
 
-    # ===== 模块二 大涨标的 =====
-    lines += ["## 二、大涨标的雷达（近20日）", ""]
+    # ===== 1.2 资金主线(原模块三, v3 并入大盘) =====
+    fl = data.sector_flows(8, 6)
+    if not fl["inflow"] and not fl["outflow"]:
+        degraded.append("板块资金流")
+    def flow_txt(rows, sign):
+        out = []
+        for r in rows[:5]:
+            streak = flow_streak(hist + [{"flows": fl}], r["name"], sign) if hist else 1
+            tag = "·连续%d日" % streak if streak >= 2 else ""
+            out.append("%s(%+.1f亿, %+.1f%%%s)" % (r["name"], r["amount"], r.get("pct") or 0, tag))
+        return "、".join(out)
+    lines += ["### 1.2 资金主线", "",
+              "**主力净流入**：" + (flow_txt(fl["inflow"], 1) or "未获取"), "",
+              "**主力净流出**：" + (flow_txt(fl["outflow"], -1) or "未获取"), ""]
+    try:
+        p = charts.chart_flow(fl["inflow"], fl["outflow"], os.path.join(outdir, "chart2_flow.png"))
+        if p:
+            fig_no += 1
+            imgs.append((p, "〖图%d〗" % fig_no))
+            lines += ["〖图%d〗行业主力资金净额（红入绿出）" % fig_no, ""]
+    except Exception:
+        degraded.append("图2")
+
+    # ===== 1.3 情绪梯队(原模块二, v3 并入大盘) =====
+    lines += ["### 1.3 情绪梯队", ""]
     gainers = data.top_gainers_20d(15)
     if not gainers:
         degraded.append("涨幅榜")
@@ -271,41 +385,83 @@ def build(args):
         lines.append("(近20日涨幅榜未获取)")
     lb = data.lianban_ladder()
     if lb:
-        lines += ["", "**连板梯队**（≥2连板 %d 只）：" % len(lb)]
-        lines.append("、".join("%s(%d板)" % (x["name"], x["days"]) for x in lb[:14]))
-    lines += ["", "〖图2〗近20日涨幅榜 Top15（★=L2精选表 ◎=十倍股终选池）", ""]
+        hi_lb = [x for x in lb if x["days"] >= 4]      # 一行化: 只点名≥4板
+        tail = "、".join("%s(%d板)" % (x["name"], x["days"]) for x in hi_lb) if hi_lb else "无"
+        lines += ["", "**连板梯队**（≥2连板 %d 只｜≥4板：%s）" % (len(lb), tail)]
     try:
-        p = charts.chart_gainers(gainers, os.path.join(outdir, "chart2_gainers.png"))
-        imgs.append((p, "〖图2〗"))
+        p = charts.chart_gainers(gainers, os.path.join(outdir, "chart3_gainers.png"))
+        fig_no += 1
+        imgs.append((p, "〖图%d〗" % fig_no))
+        lines += ["", "〖图%d〗近20日涨幅榜 Top15（★=L2精选表 ◎=十倍股终选池）" % fig_no, ""]
     except Exception:
-        lines.append("(图2生成失败)")
-
-    # ===== 模块三 当前热点(带连续性) =====
-    fl = data.sector_flows(8, 6)
-    if not fl["inflow"] and not fl["outflow"]:
-        degraded.append("板块资金流")
-    def flow_txt(rows, sign):
-        out = []
-        for r in rows[:8]:
-            streak = flow_streak(hist + [{"flows": fl}], r["name"], sign) if hist else 1
-            tag = "·连续%d日" % streak if streak >= 2 else ""
-            out.append("%s(%+.1f亿, %+.1f%%%s)" % (r["name"], r["amount"], r.get("pct") or 0, tag))
-        return "、".join(out)
-    lines += ["## 三、当前热点", "",
-              "**主力净流入**：" + (flow_txt(fl["inflow"], 1) or "未获取"), "",
-              "**主力净流出**：" + (flow_txt(fl["outflow"], -1) or "未获取"), ""]
-    lines += ["〖图3〗行业主力资金净额（红入绿出）", ""]
-    try:
-        p = charts.chart_flow(fl["inflow"], fl["outflow"], os.path.join(outdir, "chart3_flow.png"))
-        if p:
-            imgs.append((p, "〖图3〗"))
-    except Exception:
-        lines.append("(图3生成失败)")
+        degraded.append("图3")
     lines += ["⟦CLAUDE: 今日主线一句话——先读同目录 notes_for_claude.md 素材包(昨日vs今日资金/连板/量能对比), 再结合上方数据写1-2句：主线是延续/切换/新起⟧", ""]
 
-    # ===== 模块四 关注标的(分组双卡) =====
+    # ===== 1.4 财报高增Top20(v3.4 2026-11-16: 单季归母>40% × 披露后涨幅) =====
+    emom, emom_err = None, None
+    try:
+        emom, emom_err = data.earnings_momentum(20)
+    except Exception as ex:
+        emom_err = str(ex)[:30]
+    lines += ["### 1.4 财报高增Top20（单季归母>40% × 披露后涨幅 × 十倍股分诊）", ""]
+    tri = None
+    if emom and emom["rows"]:
+        tri = data.tenscreener_triage([t["code"] for t in emom["rows"]],
+                                      {t["code"]: t["name"] for t in emom["rows"]})
+        if not tri:
+            degraded.append("十倍股分诊(tenscreener)")
+    _zh = {"uptrend": "趋势", "pullback": "回调", "left": "左侧"}
+
+    def _tri_cell(code):
+        r = (tri or {}).get(code)
+        if not r:
+            return "—"
+        g, st = r.get("grade"), r.get("state")
+        if g == "done":
+            return "**❌已兑现·走完%.1fx**" % (r.get("multiple") or 0)
+        if g in ("A", "B"):
+            return "**%s·%s%.0f%%**" % (g, _zh.get(st, st), 100 - (r.get("near_high_ratio") or 100))
+        if g == "C":
+            return "C·闸门未过"
+        return "—"
+
+    if emom and emom["rows"]:
+        lines += ["> 口径: %s单季归母同比>40%%且≥1亿, 候选=单季归母Top100, 按「披露日收盘→最新收盘」涨幅排序(前复权, 基准价缓存)" % emom["period_label"], "",
+                  "> 十倍股分诊(v3.5): tenscreener生命周期硬判——已涨≥5倍+回撤≥30%+反弹未过前高9折=**已兑现非候选**; A=趋势候选过闸 B=左侧/回调过闸 C=闸门未过", "",
+                  "| 标的 | 单季归母 | 单季同比 | 披露日 | 披露后涨幅 | 连续在榜 | 十倍股分诊 |",
+                  "|---|---:|---:|---|---:|---:|---|"]
+        for t in emom["rows"]:
+            lines.append("| %s(%s) | %s亿 | +%.0f%% | %s | **%+.1f%%** | %d天 | %s |" % (
+                t["name"], t["code"], t["np_yi"], t["yoy_pct"], t["disc_date"],
+                t["chg_pct"], t["streak"], _tri_cell(t["code"])))
+        lines += [""]
+    else:
+        emom_msg = emom_err or "无数据"
+        lines += ["(财报高增榜未获取: %s)" % emom_msg, ""]
+        degraded.append("财报高增榜(%s)" % emom_msg[:24])
+
+    # ===== 1.5 行业高频指标(v3.6: 通用指标注册表, 配置驱动不绑个人持仓) =====
+    try:
+        inds = data.industry_indicators()
+    except Exception:
+        inds = []
+        degraded.append("行业高频指标")
+    if inds:
+        _frq = {"daily": "日更", "weekly": "周更", "monthly": "月更"}
+        lines += ["### 1.5 行业高频指标（注册表驱动）", "",
+                  "| 指标 | 最新值 | 涨跌 | 频率 | 备注 |", "|---|---:|---:|---|---|"]
+        for it in inds:
+            v = it["value"]
+            lines.append("| %s | %s | %s | %s | %s |" % (
+                it["name"],
+                "{:,.2f}".format(v) if isinstance(v, (int, float)) else str(v or "—"),
+                ("%+.2f%%" % it["chg_pct"]) if it["chg_pct"] is not None else "—",
+                _frq.get(it["freq"], it["freq"]), it.get("note") or ""))
+        lines.append("")
+
+    # ===== 二、关注标的(全息卡; v3: 公告归板块三, 此处不再列) =====
     wl = load_watchlist()
-    lines += ["## 四、关注标的全息卡", ""]
+    lines += ["## 二、关注标的（全息卡）", ""]
     if not wl:
         lines += ["（未设定关注列表。`--set 代码:成本` 为持仓组, `--add 代码` 为观察组。）", ""]
     batch = data.stock_quotes_batch([s["code"] for s in wl]) if wl else {}
@@ -363,6 +519,25 @@ def build(args):
             lines.append("财报三线(最新报告期): 营收%s%% 归母%s%% 扣非%s%% %s%s" % (
                 fmt(vals[0], "%.0f"), fmt(vals[1], "%.0f"), fmt(vals[2], "%.0f"),
                 "/".join(flags), e1))
+        # 合同负债(v3.3, 2026-11-14): 订单先行指标, 预收款模式公司才有意义;
+        # 连续2季环比净增萎缩才亮⚠(单季承压多因交付旺季消耗, 非订单退潮)
+        cl_sm = None
+        try:
+            cl = data.contract_liab(code, 4)
+            if cl and (cl[0].get("cl_yi") or 0) >= 0.5:   # 余额≈0 视为非预收模式, 不渲染
+                ds = [r for r in cl if r.get("d_yi") is not None]
+                seq_txt = "→".join("%.1f" % r["cl_yi"] for r in reversed(cl))
+                d_txt = "｜".join("%+.1f亿" % r["d_yi"] for r in reversed(ds)) if ds else ""
+                warn = (" ⚠新签退潮预警" if len(ds) >= 2 and all(r["d_yi"] < 0 for r in ds[:2])
+                        else "")
+                lines.append("合同负债(订单先行): %s亿(近%d季 %s)%s%s" % (
+                    cl[0]["cl_yi"], len(cl), seq_txt,
+                    ("｜环比 " + d_txt) if d_txt else "", warn))
+                cl_sm = {"date": cl[0]["date"], "cl_yi": cl[0]["cl_yi"],
+                         "deltas": [{"date": r["date"], "d_yi": r["d_yi"]} for r in ds],
+                         "warn": bool(warn)}
+        except Exception:
+            degraded.append("合同负债:%s" % code)
         # 事件区: 解禁 + 披露
         unl = data.unlock_calendar(code, 90)
         if unl:
@@ -379,14 +554,22 @@ def build(args):
         if code in jx:
             j = jx[code]
             lines.append("精选表: %s分 · %s · %s" % (j.get("score"), j.get("stage"), j.get("action")))
-        anns = data.announcements_recent(code, days=7, limit=5)
-        if anns:
-            lines += ["近7日公告：" + "；".join("%s(%s)" % (a["title"][:28], a["date"]) for a in anns)]
         news = data.stock_news(q.get("name") or "", 3)
         if news:
             lines += ["相关新闻：" + "；".join("%s" % n["title"][:30] for n in news[:3])]
+        # 研报雷达(v3.6, 东财研报中心免费): 近30日机构覆盖, 标题+评级
+        try:
+            reps = data.stock_reports_recent(code, days=30, limit=6)
+            if reps:
+                lines.append("研报(近30日 %d 篇)：%s" % (
+                    len(reps), "；".join("%s《%s》%s" % (r["org"], r["title"][:22],
+                                                        r["rating"]) for r in reps[:3])))
+        except Exception:
+            pass
         lines.append("")
         wl_snap[code] = {"price": q.get("price"), "main_inflow_wan": q.get("main_inflow_wan"), "trig": trig}
+        if cl_sm:
+            wl_snap[code]["contract_liab"] = cl_sm
         mf60 = []
         # 持仓组专属: 近N日主力资金流序列 + 吸筹/出逃形态标注(2026-11-03新增)
         if cost:
@@ -394,7 +577,6 @@ def build(args):
                 mf = data.stock_moneyflow_daily(code, 10)
                 if len(mf) >= 3:
                     close_by_date = {r0["date"]: r0["close"] for r0 in k}
-                    rows_txt = []
                     absorb = panic = 0   # 吸筹=跌日主力买; 出逃=涨日主力卖
                     streak = 0
                     for i, m in enumerate(mf):
@@ -409,7 +591,6 @@ def build(args):
                                 absorb += 1
                             elif chg > 0 and m["main_yi"] < 0:
                                 panic += 1
-                        rows_txt.append("%s %+0.2f亿" % (m["date"][5:], m["main_yi"]))
                     for m in reversed(mf):
                         if m["main_yi"] > 0:
                             streak += 1
@@ -432,33 +613,78 @@ def build(args):
                         pattern.append("跌日吸筹×%d(主力接散户筹码)" % absorb)
                     if panic >= 3:
                         pattern.append("涨日出逃×%d⚠" % panic)
-                    lines.append("主力资金(近%d日): %s%s%s" % (
-                        len(mf), " → ".join(rows_txt[-6:]),
-                        ("｜" + verdict) if verdict else "",
+                    # v3: 逐日序列留图内(60日全息图), 正文一行摘要
+                    net5 = round(sum(m["main_yi"] for m in mf[-5:]), 2)
+                    lines.append("主力资金: 近5日净额 **%+.2f亿**%s%s" % (
+                        net5, ("｜" + verdict) if verdict else "",
                         ("｜" + "，".join(pattern)) if pattern else ""))
                     mf60 = data.stock_moneyflow_daily(code, 60)
             except Exception:
                 mf60 = []
                 pass
-        anchor = "〖图%d〗%s 近60日量价+主力资金" % (len(imgs) + 1, q.get("name") or code)
-        lines += [anchor, ""]
+        # 买方画像(v3.2, 2026-11-12): 大单结构+席位打标, 确定性渲染, 失败降级不阻塞
+        try:
+            plines, psm = profile.profile_lines(code, q.get("name") or "")
+            if plines:
+                lines += plines
+            if psm:
+                wl_snap[code]["profile"] = psm
+        except Exception:
+            degraded.append("买方画像:%s" % code)
         try:
             n60 = min(60, len(k))
+            fig_no += 1
+            anchor = "〖图%d〗%s 近60日量价+主力资金" % (fig_no, q.get("name") or code)
             p = charts.chart_stock(q.get("name") or code,
                                    [r["date"] for r in k[-n60:]], closes[-n60:], vols[-n60:],
                                    cost=cost, high52=hi52, trigger=trig,
-                                   out=os.path.join(outdir, "chart%d_%s.png" % (len(imgs) + 1, code)),
+                                   out=os.path.join(outdir, "chart%d_%s.png" % (fig_no, code)),
                                    main_flows=mf60)
             if p:
                 imgs.append((p, anchor[:4]))
+                lines += [anchor, ""]
         except Exception:
             pass
 
-    # ===== 模块五 三行小结 + 昨日观察回检 =====
+    # ===== 三、公告解读(原四B雷达, v3 升级独立板块; 异常不阻塞复盘) =====
+    try:
+        _radar_days = 2
+        if prev and prev.get("date"):
+            try:
+                _radar_days = max(2, (datetime.date.today()
+                                      - datetime.date.fromisoformat(prev["date"])).days)
+            except Exception:
+                pass
+        radar_lines, ann_new, ann_pdf = announcement_radar(wl, outdir, days=_radar_days)
+        lines += radar_lines
+        print("[radar] 新公告%d条, 带PDF解读%d条" % (ann_new, ann_pdf), flush=True)
+        # ===== 3.2 互动问答(v3.6: 互动易, 深市; 沪市e互动有会话墙暂缺——通用渠道,
+        #      watchlist 出现深市标的即自动生效) =====
+        qa_lines = []
+        for s in wl:
+            _code = str(s.get("code")).split(".")[0]
+            _name = s.get("name") or _code
+            try:
+                qas = data.irm_qa_recent(_name, _code, days=max(_radar_days, 3))
+            except Exception:
+                qas = []
+            if not qas:
+                continue
+            qa_lines.append("- **%s(%s)**：" % (_name, _code))
+            for qa in qas[:3]:
+                _a = (" → 答：%s" % qa["a"][:70]) if qa["a"] else "（暂未回复）"
+                qa_lines.append("  - (%s) 问：%s%s" % (qa["date"][5:], qa["q"][:80], _a))
+        if qa_lines:
+            lines += ["### 3.2 互动问答（互动易 · 深市）", "",
+                      "> 散户/机构在问什么、董秘怎么答——业绩相关问答是先行温度计", ""] + qa_lines + [""]
+    except Exception as ex:
+        lines += ["## 三、公告解读", "> ⚠ 公告源异常(不影响其余模块): %s" % str(ex)[:80], ""]
+
+    # ===== 四、三行小结 + 五、昨日观察回检 =====
     trend = (msh or {}).get("trend", "—")
     top_in = fl["inflow"][0]["name"] if fl["inflow"] else "—"
     top_out = fl["outflow"][0]["name"] if fl["outflow"] else "—"
-    lines += ["## 五、三行小结", "",
+    lines += ["## 四、三行小结", "",
               "- 定性：⟦CLAUDE: 依据指数分化与涨跌家数(及素材包中昨日对比), 一句话定性今日市场⟧",
               "- 最重要信号：主力主攻 **%s**、出逃 **%s**；M短线=%s%s" % (
                   top_in, top_out, trend,
@@ -468,7 +694,7 @@ def build(args):
     # 昨日观察回检(机检部分)
     checks = _recheck_yesterday(prev, batch, sh_rows, msh)
     if prev or checks:
-        lines += ["## 六、昨日观察回检", ""]
+        lines += ["## 五、昨日观察回检", ""]
         for c in checks:
             lines.append("- %s：**%s**（昨日说「%s」）" % (c["desc"], c["result"], c["quote"]))
         yw = None
@@ -497,6 +723,10 @@ def build(args):
             "flows": {"inflow": fl["inflow"], "outflow": fl["outflow"]},
             "lianban": [{"name": x["name"], "days": x["days"]} for x in lb],
             "gainers_top5": [{"name": g["name"], "pct": g["pct"]} for g in gainers[:5]],
+            "earnings_momentum": [{"name": t["name"], "code": t["code"], "chg_pct": t["chg_pct"],
+                                   "yoy_pct": t["yoy_pct"], "np_yi": t["np_yi"],
+                                   "tri": ((tri or {}).get(t["code"]) or {}).get("grade")}
+                                  for t in (emom or {}).get("rows", [])[:10]],
             "watchlist": wl_snap,
             "degraded": degraded}
     # 幂等: 同日重跑先剔除旧今日行(时间序列一日一行)
@@ -713,6 +943,23 @@ def publish(md_path, trade_date):
         raise RuntimeError("创建文档失败: " + out[:300])
     doc = m.group(1)
     url = "https://my.feishu.cn/docx/" + doc
+    # v3.5: 发布成功路径上, 把本日 pending 公告并入全局 seen(草稿永不烧公告)
+    _pend = os.path.join(outdir, "ann_pending.json")
+    if os.path.exists(_pend):
+        _seen_fp = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(md_path))),
+                                "ann_seen.json")
+        _seen = {}
+        if os.path.exists(_seen_fp):
+            try:
+                _seen = json.load(open(_seen_fp, encoding="utf-8"))
+            except Exception:
+                _seen = {}
+        try:
+            _seen.update(json.load(open(_pend, encoding="utf-8")))
+            json.dump(_seen, open(_seen_fp, "w", encoding="utf-8"), ensure_ascii=False, indent=1)
+            os.remove(_pend)
+        except Exception:
+            pass
     md = open(md_path).read()
     segs = md_to_xml_segments(md, img_by_anchor)
     ok_img = total_img = 0
