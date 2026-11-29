@@ -85,7 +85,7 @@ def announcement_radar(stocks, outdir, days=2):
                 seen.update(json.load(open(fp, encoding="utf-8")))
             except Exception:
                 pass
-    L = ["## 三、公告解读（关注标的 %d 只 · 巨潮）" % len(stocks),
+    L = ["### 2.4 公告解读（关注标的 %d 只 · 巨潮）" % len(stocks),
          "> 窗口: 近%d日新公告 | 关键公告带解读, 程序性只列 | 同一公告跨日只解读一次" % days, ""]
     texts, n_new, n_pdf = [], 0, 0
     for s in stocks:
@@ -299,7 +299,20 @@ def build(args):
     if amt_series:
         amt_series[-1]["amount_state"] = amt_state
 
-    lines += ["## 一、大盘", "", "### 1.1 指数与量能", "",
+    lines += ["## 第一部分 · 隔夜国际市场与A股大盘", ""]
+    # ===== 1.0 隔夜全球市场(v3.7 晨跑模式: 美股收盘×持仓β) =====
+    og = data.overnight_global()
+    if og:
+        lines += ["### 1.0 隔夜全球市场（美股收盘 × 持仓β）", "",
+                  "| 指标 | 收盘 | 涨跌 | β映射 |",
+                  "|---|---:|---:|---|"]
+        for x in og:
+            chg = ("%+.2f%%" % x["chg_pct"]) if x.get("chg_pct") is not None else "—"
+            lines.append("| %s | %s | %s | %s |" % (x["label"], x["price"], chg, x["beta"]))
+        lines += ["", "⟦CLAUDE: 隔夜美股(A股收盘后)对今日开盘的含义——先用1句概括昨日A股自身走势(不归因美股), 再看上表(道指/纳指/XBI/油价/汇率), 2-3句: ①昨日A股为什么这样走 ②隔夜美股确认/背离了什么 ③对今日开盘顺风/逆风/中性 + 最该注意的一件事⟧", ""]
+    else:
+        degraded.append("隔夜全球市场")
+    lines += ["### 1.1 指数与量能", "",
               "| 指数 | 收盘 | 涨跌幅 |",
               "|---|---:|---:|"]
     for x in ov:
@@ -338,7 +351,7 @@ def build(args):
         degraded.append("图1数据")
 
     # ===== 1.2 资金主线(原模块三, v3 并入大盘) =====
-    fl = data.sector_flows(8, 6)
+    fl = data.sector_flows(8, 6, asof=trade_date)   # v3.7.1: 盘前"今日"口径修复
     if not fl["inflow"] and not fl["outflow"]:
         degraded.append("板块资金流")
     def flow_txt(rows, sign):
@@ -369,19 +382,9 @@ def build(args):
     if jx_err:
         degraded.append("精选表联动(%s)" % jx_err)
     final_pool = _load_final_pool()
-    if gainers:
-        lines += ["| 标的 | 近20日涨幅 | 板块 | 总市值 | 精选表/终选池 |",
-                  "|---|---:|---|---:|---|"]
-        for g in gainers:
-            tags = []
-            if g["code"] in jx:
-                tags.append("★精选%s分" % (jx[g["code"]].get("score") or "?"))
-            if final_pool and g["name"] in final_pool:
-                tags.append("◎终选池")
-            lines.append("| %s(%s) | +%d%% | %s | %s亿 | %s |" % (
-                g["name"], g["code"], g["pct"], g["industry"],
-                "{:,}".format(g["mcap_yi"]) if g["mcap_yi"] else "—", " ".join(tags)))
-    else:
+    # v3.9.3: 删除1.3冗余表格(与图3数据完全重复), 保留连板梯队一行+图表;
+    # 精选表/终选池标签已由charts.chart_gainers在图中标注(★/◎), 无需正文重复
+    if not gainers:
         lines.append("(近20日涨幅榜未获取)")
     lb = data.lianban_ladder()
     if lb:
@@ -461,7 +464,7 @@ def build(args):
 
     # ===== 二、关注标的(全息卡; v3: 公告归板块三, 此处不再列) =====
     wl = load_watchlist()
-    lines += ["## 二、关注标的（全息卡）", ""]
+    lines += ["## 第二部分 · 重点标的分析", ""]
     if not wl:
         lines += ["（未设定关注列表。`--set 代码:成本` 为持仓组, `--add 代码` 为观察组。）", ""]
     batch = data.stock_quotes_batch([s["code"] for s in wl]) if wl else {}
@@ -647,6 +650,19 @@ def build(args):
             pass
 
     # ===== 三、公告解读(原四B雷达, v3 升级独立板块; 异常不阻塞复盘) =====
+    # ===== v4.0: 每只标的信息面(见闻搜索关键词聚合) =====
+    for s_ in wl:
+        _code = str(s_.get("code") or "").split(".")[0]
+        _name = s_.get("name") or _code
+        try:
+            _news = data.stock_news_aggregate(_code, _name, limit=3)
+        except Exception:
+            _news = []
+        if _news:
+            lines += ["", "**" + _name + " 信息面(见闻搜索):**", ""]
+            for n in _news[:4]:
+                lines.append("- (%s) %s" % ((n.get("time") or "")[:10], n["title"][:70]))
+
     try:
         _radar_days = 2
         if prev and prev.get("date"):
@@ -680,11 +696,63 @@ def build(args):
     except Exception as ex:
         lines += ["## 三、公告解读", "> ⚠ 公告源异常(不影响其余模块): %s" % str(ex)[:80], ""]
 
+    # ===== 3.3 持仓标的信息面雷达(v3.9.2, 2026-11-24) =====
+    # 只搜watchlist标的相关的纪要/电话会/调研/新闻, 不做泛搜
+    mt_lines, mt_seen_titles = [], set()
+    for s_ in wl:
+        _n = s_.get("name") or ""
+        _code = str(s_.get("code") or "").split(".")[0]
+        if not _n:
+            continue
+        # 每只标的搜4组关键词(精确匹配)
+        for _suffix in [" 电话会", " 调研", " 闭门会", " 纪要"]:
+            _kw = _n + _suffix
+            try:
+                _notes = data.meeting_notes_search(_kw, limit=3)
+            except Exception:
+                _notes = []
+            for nt in _notes:
+                _t = nt.get("title") or ""
+                if not _t or _t in mt_seen_titles:
+                    continue
+                # 标题必须含标的名或代码(确保相关)
+                if _n in _t or _code in _t:
+                    mt_seen_titles.add(_t)
+                    _time = (nt.get("time") or "")[:10]
+                    _sum = (nt.get("summary") or "").replace("<em>","").replace("</em>","")
+                    mt_lines.append("- **%s**: (%s) %s%s" % (_n, _time, _t[:70],
+                        (" — %s..." % _sum[:100]) if _sum else ""))
+    # 补一轮: 直接搜标的名称(不带后缀), 捞业绩说明会公告等
+    for s_ in wl:
+        _n = s_.get("name") or ""
+        if not _n:
+            continue
+        try:
+            _notes = data.meeting_notes_search(_n, limit=5)
+        except Exception:
+            _notes = []
+        for nt in _notes:
+            _t = nt.get("title") or ""
+            if not _t or _t in mt_seen_titles:
+                continue
+            if _n in _t and any(k in _t for k in ["电话会","调研","纪要","业绩说明","闭门会","分析师"]):
+                mt_seen_titles.add(_t)
+                _time = (nt.get("time") or "")[:10]
+                _sum = (nt.get("summary") or "").replace("<em>","").replace("</em>","")
+                mt_lines.append("- **%s**: (%s) %s%s" % (_n, _time, _t[:70],
+                    (" — %s..." % _sum[:100]) if _sum else ""))
+    if mt_lines:
+        lines += ["### 2.5 持仓标的信息面（电话会/调研/纪要）", "",
+                  "> 机构信息面——持仓标的的电话会纪要/调研记录/闭门会观点", ""] + mt_lines[:8] + [""]
+    else:
+        lines += ["### 2.5 持仓标的信息面（电话会/调研/纪要）", "",
+                  "持仓标的近无相关纪要(电话会/调研在财报季密集出现)。", ""]
+
     # ===== 四、三行小结 + 五、昨日观察回检 =====
     trend = (msh or {}).get("trend", "—")
     top_in = fl["inflow"][0]["name"] if fl["inflow"] else "—"
     top_out = fl["outflow"][0]["name"] if fl["outflow"] else "—"
-    lines += ["## 四、三行小结", "",
+    lines += ["## 第三部分 · 总结与展望", "",
               "- 定性：⟦CLAUDE: 依据指数分化与涨跌家数(及素材包中昨日对比), 一句话定性今日市场⟧",
               "- 最重要信号：主力主攻 **%s**、出逃 **%s**；M短线=%s%s" % (
                   top_in, top_out, trend,
@@ -717,6 +785,7 @@ def build(args):
 
     # machine.jsonl append(时间序列, 一日一行; 在 .gitignore 保护下)
     snap = {"date": trade_date,
+            "overnight": [{"l": x["label"], "c": x["chg_pct"]} for x in (og or [])],
             "indices": ov, "breadth": br,
             "total_amount_yi": total_amt, "amount_state": amt_state,
             "ma": {k: msh.get(k) for k in ("ma5", "ma20", "ma250", "trend", "beta")} if msh else None,

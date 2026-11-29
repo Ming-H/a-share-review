@@ -354,14 +354,14 @@ def jingxuan_members():
 
 # ---------------- 模块三: 板块资金流(内置 flow 模块, 2026-11-05 收编) ----------------
 
-def sector_flows(top_in=8, top_out=6):
+def sector_flows(top_in=8, top_out=6, asof=None):
     """行业板块主力净流入/流出: {inflow: [...], outflow: [...]}。"""
     res = {"inflow": [], "outflow": []}
     if flow.wencai_cli_path() is None:
         return res
     for view, key, n in (("industry-inflow", "inflow", top_in), ("industry-outflow", "outflow", top_out)):
         try:
-            rows, _meta = flow.fetch_rows(view, top=n, timeout=90)
+            rows, _meta = flow.fetch_rows(view, top=n, timeout=90, asof=asof)
             res[key] = [{"name": r.get("name"),
                          "amount": round((r.get("amount") or 0) / 1e8, 2),
                          "pct": r.get("pct")} for r in rows]
@@ -378,10 +378,22 @@ def stock_quotes_batch(codes):
     if not codes:
         return {}
     secids = ",".join(_secid(c) for c in codes)
+    # v3.7.1: push2 https 间歇重置(2026-11-19晨实测批量行情降级) → https/http/91镜像三级轮询
+    q = ("secids=%s&fields=f2,f3,f8,f9,f12,f14,f20,f21,f62"
+         "&ut=fa5fd1943c7b386f172d6893dbfba10b" % secids)
+    d = None
+    for _u in ("https://push2.eastmoney.com/api/qt/ulist.np/get?" + q,
+               "http://push2.eastmoney.com/api/qt/ulist.np/get?" + q,
+               "https://91.push2.eastmoney.com/api/qt/ulist.np/get?" + q):
+        try:
+            d = _get(_u, retries=1)
+            if d and (d.get("data") or {}).get("diff"):   # 空diff不算成功, 继续轮询
+                break
+        except Exception:
+            continue
     try:
-        d = _get("https://push2.eastmoney.com/api/qt/ulist.np/get?secids=%s"
-                 "&fields=f2,f3,f8,f9,f12,f14,f20,f21,f62&ut=fa5fd1943c7b386f172d6893dbfba10b" % secids)
-        out = {}
+        if d is None:
+            raise RuntimeError("ulist三级轮询全部失败")
         for it in (d.get("data") or {}).get("diff") or []:
             code = it.get("f12")
             if not code:
@@ -399,6 +411,33 @@ def stock_quotes_batch(codes):
         return out
     except Exception:
         return {}
+
+
+def stock_quotes_batch_tx(codes):
+    """腾讯批量行情(二级后备): {code: {name, price, chg}}。
+    push2全挂时的批量兜底——qt.gtimg.cn 一次请求可带数十只, 分批40只/请求。
+    字段: p[1]名称 p[3]现价 p[32]涨跌% (2026-11-02 v2设计文档已验证口径)。"""
+    if not codes:
+        return {}
+    out = {}
+    for i in range(0, len(codes), 40):
+        chunk = codes[i:i + 40]
+        url = "https://qt.gtimg.cn/q=" + ",".join(_sym(c) for c in chunk)
+        try:
+            req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
+            raw = urllib.request.urlopen(req, timeout=10).read().decode("gbk", "ignore")
+            for seg in raw.split(";"):
+                if "=" not in seg:
+                    continue
+                body = seg.split('"')[1] if '"' in seg else ""
+                p = body.split("~")
+                if len(p) < 33 or not p[3]:
+                    continue
+                out[str(p[2])] = {"name": p[1], "price": float(p[3]),
+                                  "chg": float(p[32]) if p[32] else None}
+        except Exception:
+            continue
+    return out
 
 
 def stock_quote(code):
@@ -469,6 +508,52 @@ def stock_kline(code, days=250):
     return [{"date": r["day"], "close": float(r["close"]), "volume": float(r["volume"])} for r in (d or [])]
 
 
+def meeting_notes_search(query, limit=5):
+    """华尔街见闻搜索电话会/闭门会/调研纪要: [{title, uri, time, summary}]。
+    v3.9(2026-11-24): 3.3 电话会/闭门会雷达数据源。
+    注意: 见闻搜索API返回item直接含title/content_short(不嵌套resource.data),
+    且title带<em>高亮标签须清除。"""
+    try:
+        d = _get("https://api-one-wscn.awtmt.com/apiv1/search/article?query=%s&limit=%d"
+                 % (urllib.parse.quote(query), limit),
+                 {"User-Agent": "Mozilla/5.0"}, timeout=10)
+        out = []
+        for it in (d.get("data") or {}).get("items") or []:
+            title = (it.get("title") or "").replace("<em>", "").replace("</em>", "")
+            if not title:
+                continue
+            out.append({"title": title,
+                        "uri": it.get("uri") or "",
+                        "time": str(it.get("display_time") or ""),
+                        "summary": (it.get("content_short") or "")[:120]})
+        return out
+    except Exception:
+        return []
+
+
+# 每个标的的搜索关键词配置(可扩展)
+STOCK_KEYWORDS = {
+    "300432": ["示例标的A", "造船", "VLCC", "油运", "新造船价"],
+    "688498": ["XX公司", "CXO", "医药外包", "生物科技"],
+    "688498": ["XX标的", "红外", "军工电子"],
+}
+
+def stock_news_aggregate(code, name=None, limit=3):
+    """多渠道信息聚合(v4.0): 对单个标的用关键词搜见闻+股吧, 返回汇总列表。
+    → [{source, title, uri, time, summary}] 或 []。"""
+    kws = STOCK_KEYWORDS.get(str(code).split(".")[0], [])
+    if not kws and name:
+        kws = [name]
+    out = []
+    for kw in kws[:3]:  # 最多搜3组关键词, 控制API压力
+        items = stock_news(kw, limit=limit)
+        for it in items:
+            if it.get("title") and it["title"] not in [x["title"] for x in out]:
+                out.append({"source": "见闻", "title": it["title"],
+                            "uri": it.get("uri"), "time": it.get("time", "")})
+    return out[:8]  # 最多8条
+
+
 def stock_news(name, limit=5):
     """华尔街见闻搜索: [{title, uri, time}]。"""
     try:
@@ -477,10 +562,15 @@ def stock_news(name, limit=5):
                  {"User-Agent": "Mozilla/5.0"}, timeout=10)
         out = []
         for it in (d.get("data") or {}).get("items") or []:
-            a = (it.get("resource") or {}).get("data") or {}
-            if a.get("title"):
-                out.append({"title": a["title"], "uri": a.get("uri"),
-                            "time": (a.get("display_time") or "")})
+            # v4.0.1修复: 见闻API返回item直接含title(不嵌套resource.data), 且带<em>标签
+            title = (it.get("title") or "").replace("<em>", "").replace("</em>", "")
+            if not title:
+                a = (it.get("resource") or {}).get("data") or {}
+                title = (a.get("title") or "").replace("<em>", "").replace("</em>", "")
+            if title:
+                out.append({"title": title,
+                            "uri": it.get("uri") or it.get("source_uri") or "",
+                            "time": str(it.get("display_time") or "")})
         return out
     except Exception:
         return []
@@ -900,6 +990,9 @@ def earnings_momentum(n=20, cand_limit=100):
         base,price,chg_pct,streak}]}, err_or_None)。问财空返回时 rows=[] + err。"""
     label, period = latest_report_period()
     cands = earnings_high_growth_screen(label, cand_limit)
+    if not cands:   # 问财间歇性空返回(2026-11-18/19三次实测: 同句式分钟级0条↔420条) → 延时重试一次
+        time.sleep(3)
+        cands = earnings_high_growth_screen(label, cand_limit)
     if not cands:
         return {"period_label": label, "period": period,
                 "rows": []}, "问财筛选无返回"
@@ -911,6 +1004,8 @@ def earnings_momentum(n=20, cand_limit=100):
     if cache.get("period") != period:          # 报告期滚动 → 缓存重建(基准价/连榜清零)
         cache = {"period": period, "base": {}, "streak": {}, "updated": None}
     quotes = stock_quotes_batch([c["code"] for c in cands])
+    if not quotes:   # v3.7.3: push2批量全挂(2026-11-19晨实测) → 腾讯批量兜底(40只/请求, 秒级)
+        quotes = stock_quotes_batch_tx([c["code"] for c in cands])
     rows = []
     for c in cands:
         if not c["disc_date"]:
@@ -1037,3 +1132,54 @@ def industry_indicators():
         except Exception:
             continue
     return out
+
+
+# ---------------- 模块1.0: 隔夜全球市场(v3.7, 2026-11-19 晨跑模式) ----------------
+# 美股收盘(北京05:00后定论)+持仓β映射; 注册表驱动, 任一符号缺失自动跳过。
+# 晨跑(07:00-09:00)运行时美股已收盘且公告窗口完整, 是本模块设计的标准场景。
+
+OVERNIGHT_REGISTRY = [
+    ("100.DJIA",  "道琼斯",           "全球风险偏好", 100),
+    ("100.NDX",   "纳斯达克",         "科技主线β", 100),
+    ("100.SPX",   "标普500",          "全球基调", 100),
+    ("107.SMH",   "费城半导体ETF",    "科创/半导体β", 100),
+    ("107.XBI",   "XBI生物科技ETF",   "XX公司β(CXO)", 100),
+    ("107.USO",   "原油ETF",          "示例标的β(油运/造船链)", 100),
+    ("133.USDCNH", "美元/离岸人民币", "外资流向", 10000),  # 外汇×10000口径(指数/ETF为×100)
+    ("100.N225",  "日经225",          "亚太对照", 100),
+]
+
+
+def _parse_overnight(diff):
+    """ulist diff → [{label, price, chg_pct, beta}](纯函数, 可离线单测)。
+    key = f13(市场).f12(代码); 价格/涨跌幅 ×100 还原; 缺符号跳过。"""
+    by = {}
+    for it in diff or []:
+        by["%s.%s" % (it.get("f13"), it.get("f12"))] = it
+    out = []
+    for secid, label, beta, div in OVERNIGHT_REGISTRY:
+        it = by.get(secid)
+        if not it or not isinstance(it.get("f2"), (int, float)):
+            continue
+        chg = it.get("f3") if isinstance(it.get("f3"), (int, float)) else None
+        out.append({"label": label, "price": round(it["f2"] / float(div), div >= 1000 and 4 or 2),
+                    "chg_pct": round(chg / 100.0, 2) if chg is not None else None, "beta": beta})
+    return out
+
+
+def overnight_global():
+    """隔夜全球市场快照(东财ulist批量, 免费) → list(可能为空=降级)。
+    push2 https 间歇重置(2026-11-19实测) → https→http→91镜像 三级轮询。"""
+    secids = ",".join(x[0] for x in OVERNIGHT_REGISTRY)
+    q = "secids=%s&fields=f2,f3,f12,f13,f14&ut=fa5fd1943c7b386f172d6893dbfba10b" % secids
+    for url in ("https://push2.eastmoney.com/api/qt/ulist.np/get?" + q,
+                "http://push2.eastmoney.com/api/qt/ulist.np/get?" + q,
+                "https://91.push2.eastmoney.com/api/qt/ulist.np/get?" + q):
+        try:
+            d = _get(url, retries=1)
+            diff = (d.get("data") or {}).get("diff")
+            if diff:
+                return _parse_overnight(diff)
+        except Exception:
+            continue
+    return []
