@@ -467,7 +467,25 @@ def build(args):
     lines += ["## 第二部分 · 重点标的分析", ""]
     if not wl:
         lines += ["（未设定关注列表。`--set 代码:成本` 为持仓组, `--add 代码` 为观察组。）", ""]
-    batch = data.stock_quotes_batch([s["code"] for s in wl]) if wl else {}
+    # v4.0.3: 腾讯单股优先(完整字段), push2单股只补充主力资金
+    batch = {}
+    for s_ in wl:
+        _c = str(s_.get("code") or "").split(".")[0]
+        # ① 腾讯单股(可靠+完整字段)
+        try:
+            batch[_c] = data.stock_quote_tx(_c)
+        except Exception:
+            batch[_c] = {}
+        # ② push2单股补充主力资金
+        try:
+            _q = data.stock_quote(_c)
+            if _q and _q.get("main_inflow_wan") is not None:
+                if _c not in batch or not batch[_c].get("price"):
+                    batch[_c] = _q
+                else:
+                    batch[_c]["main_inflow_wan"] = _q["main_inflow_wan"]
+        except Exception:
+            pass
     if wl and not batch:
         degraded.append("批量行情(ulist)")
     fund = data.fundamentals_threeline([s["code"] for s in wl]) if wl else {}

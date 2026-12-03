@@ -373,50 +373,69 @@ def sector_flows(top_in=8, top_out=6, asof=None):
 # ---------------- 模块四: 个股全景 ----------------
 
 def stock_quotes_batch(codes):
-    """批量行情(主链, 2026-11-02 实测稳定): {code: {price, chg, turnover, pe, mcap_yi, float_mcap_yi, main_inflow_wan, name}}。
-    ulist.np/get: f2价格x100 f3涨跌x100 f8换手x100 f9PE(动)x100 f20总市值 f21流通市值 f62主力净流入(元)。"""
+    """批量行情(v4.0.3简化版): ①push2(三级轮询) ②腾讯批量兜底(完整字段)。
+    v4.0.3修复: 原版out={}初始化在补丁中丢失导致push2有数据也返回空。"""
     if not codes:
         return {}
+    # ① push2三级轮询
     secids = ",".join(_secid(c) for c in codes)
-    # v3.7.1: push2 https 间歇重置(2026-11-19晨实测批量行情降级) → https/http/91镜像三级轮询
     q = ("secids=%s&fields=f2,f3,f8,f9,f12,f14,f20,f21,f62"
          "&ut=fa5fd1943c7b386f172d6893dbfba10b" % secids)
-    d = None
     for _u in ("https://push2.eastmoney.com/api/qt/ulist.np/get?" + q,
                "http://push2.eastmoney.com/api/qt/ulist.np/get?" + q,
                "https://91.push2.eastmoney.com/api/qt/ulist.np/get?" + q):
         try:
             d = _get(_u, retries=1)
-            if d and (d.get("data") or {}).get("diff"):   # 空diff不算成功, 继续轮询
-                break
+            diff = (d.get("data") or {}).get("diff") if d else None
+            if not diff:
+                continue
+            out = {}
+            for it in diff:
+                code = it.get("f12")
+                if not code:
+                    continue
+                out[str(code)] = {
+                    "name": it.get("f14"),
+                    "price": it["f2"] / 100.0 if isinstance(it.get("f2"), (int, float)) else None,
+                    "chg": it["f3"] / 100.0 if isinstance(it.get("f3"), (int, float)) else None,
+                    "turnover_pct": it["f8"] / 100.0 if isinstance(it.get("f8"), (int, float)) else None,
+                    "pe_ttm": it["f9"] / 100.0 if isinstance(it.get("f9"), (int, float)) else None,
+                    "mktcap_yi": round(it["f20"] / 1e8, 0) if it.get("f20") else None,
+                    "float_mcap_yi": round(it["f21"] / 1e8, 0) if it.get("f21") else None,
+                    "main_inflow_wan": round(it["f62"] / 1e4, 0) if isinstance(it.get("f62"), (int, float)) else None,
+                }
+            if out:
+                return out
         except Exception:
             continue
+    # ② 腾讯批量兜底(含换手/PE/市值/PB)
+    return stock_quotes_batch_tx(codes)
+
+
+def stock_quote_tx(code):
+    """腾讯单股行情(终级后备): {name, price, chg, turnover_pct, pe_ttm, mktcap_yi}。
+    单股模式需用批量URL+自解析, 不用qt.gtimg.cn/q=sz688498单格式(返回v_pv_none_match)。"""
     try:
-        if d is None:
-            raise RuntimeError("ulist三级轮询全部失败")
-        for it in (d.get("data") or {}).get("diff") or []:
-            code = it.get("f12")
-            if not code:
-                continue
-            out[str(code)] = {
-                "name": it.get("f14"),
-                "price": it["f2"] / 100.0 if isinstance(it.get("f2"), (int, float)) else None,
-                "chg": it["f3"] / 100.0 if isinstance(it.get("f3"), (int, float)) else None,
-                "turnover_pct": it["f8"] / 100.0 if isinstance(it.get("f8"), (int, float)) else None,
-                "pe_ttm": it["f9"] / 100.0 if isinstance(it.get("f9"), (int, float)) else None,
-                "mktcap_yi": round(it["f20"] / 1e8, 0) if it.get("f20") else None,
-                "float_mcap_yi": round(it["f21"] / 1e8, 0) if it.get("f21") else None,
-                "main_inflow_wan": round(it["f62"] / 1e4, 0) if isinstance(it.get("f62"), (int, float)) else None,
-            }
-        return out
+        sym = _sym(code)
+        url = "https://qt.gtimg.cn/q=" + sym
+        req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
+        raw = urllib.request.urlopen(req, timeout=10).read().decode("gbk", "ignore")
+        body = raw.split('"')[1]
+        p = body.split("~")
+        if len(p) < 47 or not p[3]:
+            return {}
+        def _f(idx):
+            try: return float(p[idx]) if p[idx] else None
+            except: return None
+        return {"name": p[1], "price": _f(3), "chg": _f(32),
+                "turnover_pct": _f(38), "pe_ttm": _f(39),
+                "mktcap_yi": _f(45), "float_mcap_yi": _f(44), "pb": _f(46)}
     except Exception:
         return {}
 
-
 def stock_quotes_batch_tx(codes):
-    """腾讯批量行情(二级后备): {code: {name, price, chg}}。
-    push2全挂时的批量兜底——qt.gtimg.cn 一次请求可带数十只, 分批40只/请求。
-    字段: p[1]名称 p[3]现价 p[32]涨跌% (2026-11-02 v2设计文档已验证口径)。"""
+    """腾讯批量行情(终级后备): {code: {name, price, chg, turnover_pct, pe_ttm, mktcap_yi, pb}}。
+    push2全挂时的批量兜底。v4.0.2: 扩展字段p[38]换手p[39]PE p[45]总市值p[46]PB。"""
     if not codes:
         return {}
     out = {}
@@ -427,18 +446,23 @@ def stock_quotes_batch_tx(codes):
             req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
             raw = urllib.request.urlopen(req, timeout=10).read().decode("gbk", "ignore")
             for seg in raw.split(";"):
-                if "=" not in seg:
+                if '"' not in seg:
                     continue
-                body = seg.split('"')[1] if '"' in seg else ""
+                body = seg.split('"')[1]
                 p = body.split("~")
-                if len(p) < 33 or not p[3]:
+                if len(p) < 47 or not p[3]:
                     continue
-                out[str(p[2])] = {"name": p[1], "price": float(p[3]),
-                                  "chg": float(p[32]) if p[32] else None}
+                def _f(idx):
+                    try: return float(p[idx]) if p[idx] else None
+                    except: return None
+                out[str(p[2])] = {
+                    "name": p[1], "price": _f(3), "chg": _f(32),
+                    "turnover_pct": _f(38), "pe_ttm": _f(39),
+                    "mktcap_yi": _f(45), "float_mcap_yi": _f(44), "pb": _f(46),
+                }
         except Exception:
             continue
     return out
-
 
 def stock_quote(code):
     """单股快照(后备: 批量接口未覆盖时)。东财单股(含f170修复) → 腾讯(仅价/涨跌)。"""
