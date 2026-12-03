@@ -20,9 +20,9 @@ v2 变更(2026-11-02 设计升级: 从"日报快照"到"连续复盘系统"):
   python3 review.py                          # 全自动: 取数→图表→markdown→飞书发布
   python3 review.py --no-publish             # 只产出 outputs/{date}/review.md + 图表(Claude润色后再发)
   python3 review.py --publish                # 发布已存在的 outputs/{date}/review.md
-  python3 review.py --set 300432:1500.00,688498:250.00   # holding(带成本)
+  python3 review.py --set 600519:1500.00,300750:250.00   # holding(带成本,示例)
   python3 review.py --add 300750             # watching(无成本) 追加
-  python3 review.py --remove 300432 --list --clear
+  python3 review.py --remove 600519 --list --clear
 
 隐私: watchlist.json 与 outputs/ 均在 .gitignore 中, 永不进仓库。
 """
@@ -1066,7 +1066,7 @@ def publish(md_path, trade_date):
 
 def main():
     ap = argparse.ArgumentParser(description="A股复盘 v2(手动运行)")
-    ap.add_argument("--set", help="设定关注列表(带成本=持仓): 300432:1500.00,300750")
+    ap.add_argument("--set", help="设定关注列表(带成本=持仓): 600519:1500.00,300750")
     ap.add_argument("--add", action="append", help="追加观察标的(可多次)")
     ap.add_argument("--remove", action="append", help="移除标的")
     ap.add_argument("--clear", action="store_true", help="清空关注列表")

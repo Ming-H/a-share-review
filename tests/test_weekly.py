@@ -162,19 +162,19 @@ class TestAggregateGainers:
 class TestRecheckLastWeek:
     def _prev(self):
         return {"week_end": "2026-11-18",
-                "watchlist": {"300432": {"week_close": 170.0, "trig": 175.0}},
+                "watchlist": {"600519": {"week_close": 1700.0, "trig": 1750.0}},
                 "idx_weekly": {"sh": {"close": 3580.0, "ma5w": 3600.0}},
                 "next_watch": []}
 
     def test_trigger_hit_and_miss(self):
-        klines = {"300432": [{"date": "2026-11-18", "close": 176.0}]}
+        klines = {"600519": [{"date": "2026-11-18", "close": 1760.0}]}
         out = recheck_last_week(self._prev(), klines, sh_close=3590.0)
         by = {r["desc"]: r for r in out}
-        assert "已突破✅" in by["300432 触发位175.00"]["result"]
+        assert "已突破✅" in by["600519 触发位1750.00"]["result"]
 
-        klines2 = {"300432": [{"date": "2026-11-18", "close": 171.0}]}
+        klines2 = {"600519": [{"date": "2026-11-18", "close": 1710.0}]}
         out2 = recheck_last_week(self._prev(), klines2, sh_close=3590.0)
-        assert "未突破" in {r["desc"]: r for r in out2}["300432 触发位175.00"]["result"]
+        assert "未突破" in {r["desc"]: r for r in out2}["600519 触发位1750.00"]["result"]
 
     def test_week_ma5_guard(self):
         out = recheck_last_week(self._prev(), {}, sh_close=3610.0)

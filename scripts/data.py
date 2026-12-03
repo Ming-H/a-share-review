@@ -414,7 +414,7 @@ def stock_quotes_batch(codes):
 
 def stock_quote_tx(code):
     """腾讯单股行情(终级后备): {name, price, chg, turnover_pct, pe_ttm, mktcap_yi}。
-    单股模式需用批量URL+自解析, 不用qt.gtimg.cn/q=sz688498单格式(返回v_pv_none_match)。"""
+    单股模式需用批量URL+自解析, 不用qt.gtimg.cn/q=sz600519单格式(返回v_pv_none_match)。"""
     try:
         sym = _sym(code)
         url = "https://qt.gtimg.cn/q=" + sym
@@ -557,9 +557,9 @@ def meeting_notes_search(query, limit=5):
 
 # 每个标的的搜索关键词配置(可扩展)
 STOCK_KEYWORDS = {
-    "300432": ["示例标的A", "造船", "VLCC", "油运", "新造船价"],
-    "688498": ["XX公司", "CXO", "医药外包", "生物科技"],
-    "688498": ["XX标的", "红外", "军工电子"],
+    # 示例配置(按需增删): 代码 -> 搜索关键词
+    "600519": ["贵州茅台", "白酒", "高端消费"],
+    "300750": ["宁德时代", "动力电池", "储能"],
 }
 
 def stock_news_aggregate(code, name=None, limit=3):
@@ -890,7 +890,7 @@ def contract_liab(code, periods=4):
     订单先行指标(预收款模式公司: 造船/军工/地产/装修/部分设备): 签单即收首付,
     余额先涨、1.5-3年后转收入; 环比净增连续萎缩 = 新签退潮的最早警报(领先收入
     拐点 1-2 年)。注意交付旺季余额天然承压(确认收入消耗大), 跨期对比须剔季节性
-    (示例标的 2025Q4 仅+5.5% 即交付冲刺所致, 非订单退潮)。
+    (造船类标的 2025Q4 仅+5.5% 即交付冲刺所致, 非订单退潮)。
 
     → [{"date","cl_yi","d_yi","pct"}] 最新在前, 共 periods 期; 失败/无数据返回 []。
     非预收模式公司余额≈0, 调用方自行决定是否展示。"""
@@ -1100,7 +1100,7 @@ def irm_qa_recent(name, code, days=7, limit=5):
 
 def stock_reports_recent(code, days=14, limit=5):
     """东财研报中心近N日研报(免费): [{title, org, rating, date}]。2026-11-18 实测
-    示例标的A返回东吴/国金/开源等真实研报。失败返回 []。"""
+    示例标的返回东吴/国金/开源等真实研报。失败返回 []。"""
     c = str(code).split(".")[0]
     end = datetime.date.today()
     begin = end - datetime.timedelta(days=days)
@@ -1167,8 +1167,8 @@ OVERNIGHT_REGISTRY = [
     ("100.NDX",   "纳斯达克",         "科技主线β", 100),
     ("100.SPX",   "标普500",          "全球基调", 100),
     ("107.SMH",   "费城半导体ETF",    "科创/半导体β", 100),
-    ("107.XBI",   "XBI生物科技ETF",   "XX公司β(CXO)", 100),
-    ("107.USO",   "原油ETF",          "示例标的β(油运/造船链)", 100),
+    ("107.XBI",   "XBI生物科技ETF",   "CXO/创新药β", 100),
+    ("107.USO",   "原油ETF",          "油运/造船链β", 100),
     ("133.USDCNH", "美元/离岸人民币", "外资流向", 10000),  # 外汇×10000口径(指数/ETF为×100)
     ("100.N225",  "日经225",          "亚太对照", 100),
 ]
