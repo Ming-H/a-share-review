@@ -615,13 +615,17 @@ def build(args):
         news = data.stock_news(q.get("name") or "", 3)
         if news:
             lines += ["相关新闻：" + "；".join("%s" % n["title"][:30] for n in news[:3])]
-        # 研报雷达(v3.6, 东财研报中心免费): 近30日机构覆盖, 标题+评级
+        # 研报雷达(v4.3, hibor替代东财): 近7日, 标题+链接+机构+评级
         try:
-            reps = data.stock_reports_recent(code, days=30, limit=6)
-            if reps:
-                lines.append("研报(近30日 %d 篇)：%s" % (
-                    len(reps), "；".join("%s《%s》%s" % (r["org"], r["title"][:22],
-                                                        r["rating"]) for r in reps[:3])))
+            hib_reps = data.hibor_reports_recent(q.get("name") or code, days=7)
+            if hib_reps:
+                lines.append("研报(近7日 %d 篇):" % len(hib_reps))
+                for r in hib_reps[:5]:
+                    if r["web_url"]:
+                        lines.append("- [%s](%s) %s | %s | %s" % (
+                            r["title"], r["web_url"], r["broker"], r["date"], r["rating"]))
+                    else:
+                        lines.append("- %s | %s | %s" % (r["title"], r["broker"], r["date"]))
         except Exception:
             pass
         lines.append("")

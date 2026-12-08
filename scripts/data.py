@@ -1098,6 +1098,45 @@ def irm_qa_recent(name, code, days=7, limit=5):
         return []
 
 
+def hibor_reports_recent(name, days=7):
+    """hibor研报(近N日, v4.3替代东财): [{title, broker, date, rating, web_url}]。
+    调 hibor-research CLI(慧博终端, 含摘要模式以获取链接)。
+    失败返回 [](不阻塞复盘)。"""
+    import subprocess as _sp
+    import sys as _sys
+    import tempfile as _tf
+    hibor_cli = None
+    for _p in (os.path.join(SKILL_DIR, "..", "hibor-research", "scripts", "cli.py"),
+               "/Users/z/Documents/work/.claude/skills/hibor-research/scripts/cli.py"):
+        if os.path.exists(_p):
+            hibor_cli = _p
+            break
+    if not hibor_cli:
+        return []
+    cutoff = (datetime.date.today() - datetime.timedelta(days=days)).isoformat()
+    try:
+        with _tf.TemporaryDirectory() as tmpdir:
+            r = _sp.run(
+                [_sys.executable, hibor_cli, "search",
+                 "--keyword", name, "--months", "1",
+                 "--max-pages", "1", "--output", tmpdir],
+                capture_output=True, timeout=120)
+            d = json.loads((r.stdout or b"").decode("utf-8", "ignore"))
+        out = []
+        for row in d.get("rows") or []:
+            dt = (row.get("date") or "")[:10]
+            if dt >= cutoff:
+                out.append({"title": (row.get("title") or "").strip()[:60],
+                            "broker": row.get("broker") or "",
+                            "date": dt,
+                            "rating": row.get("rating") or "",
+                            "web_url": row.get("web_url") or ""})
+        out.sort(key=lambda x: x["date"], reverse=True)
+        return out[:5]
+    except Exception:
+        return []
+
+
 def stock_reports_recent(code, days=14, limit=5):
     """东财研报中心近N日研报(免费): [{title, org, rating, date}]。2026-11-18 实测
     示例标的返回东吴/国金/开源等真实研报。失败返回 []。"""
