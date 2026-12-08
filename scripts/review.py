@@ -258,9 +258,14 @@ def build(args):
     degraded = []
     hist = load_machine(10)
 
-    # 交易日 = 上证K线最后一根(三级降级; 全失败用自然日)
+    # 交易日 = --date 参数优先; 否则上证K线最后一根(三级降级; 全失败用自然日)
     sh_rows = data.index_closes("sh000001", 300)
-    trade_date = sh_rows[-1]["date"] if sh_rows else datetime.date.today().isoformat()
+    if getattr(args, "date", None):
+        trade_date = args.date
+        # 截取到指定日的K线(模拟"当天收盘后"视角)
+        sh_rows = [r for r in sh_rows if r["date"] <= trade_date]
+    else:
+        trade_date = sh_rows[-1]["date"] if sh_rows else datetime.date.today().isoformat()
     prev = next((d for d in reversed(hist) if d.get("date") != trade_date), None)
     outdir = os.path.join(OUTROOT, trade_date)
     os.makedirs(outdir, exist_ok=True)
@@ -317,10 +322,22 @@ def build(args):
     lines += ["### 1.1 指数与量能", "",
               "| 指数 | 收盘 | 涨跌幅 |",
               "|---|---:|---:|"]
-    for x in ov:
-        lines.append("| %s | %s | %s |" % (
-            x["name"], fmt(x["close"]), ("%+.2f%%" % x["chg"]) if x["chg"] is not None else "—"))
-    br_txt = ("涨%d家 / 跌%d家 / 平%d家" % (br["up"], br["down"], br["flat"])) if br else "未获取"
+    # --date模式: 指数从K线取(实时接口不支持历史)
+    if getattr(args, "date", None) and sh_rows:
+        prev_sh = [r for r in sh_rows if r["date"] < trade_date]
+        prev_close = prev_sh[-1]["close"] if prev_sh else None
+        cur_close = sh_rows[-1]["close"] if sh_rows else None
+        chg = round((cur_close/prev_close-1)*100, 2) if prev_close else None
+        lines.append("| 上证指数 | %s | %s |" % (fmt(cur_close), ("%+.2f%%"%chg) if chg is not None else "—"))
+        lines.append("| (其余指数为实时口径,--date模式暂不支持) | — | — |")
+    else:
+        for x in ov:
+            lines.append("| %s | %s | %s |" % (
+                x["name"], fmt(x["close"]), ("%+.2f%%" % x["chg"]) if x["chg"] is not None else "—"))
+    if getattr(args, "date", None) and br:
+        br_txt = "涨跌家数(实时口径,非%s): 涨%d/跌%d" % (trade_date, br["up"], br["down"])
+    else:
+        br_txt = ("涨%d家 / 跌%d家 / 平%d家" % (br["up"], br["down"], br["flat"])) if br else "未获取"
     ma5_s = (msh or {}).get("ma5"); ma20_s = (msh or {}).get("ma20")
     close_s = ov[0]["close"] if ov else None
     if msh and close_s and ma5_s and ma20_s:
@@ -520,6 +537,15 @@ def build(args):
                 degraded.append("行情:%s" % code)
                 continue
         k = data.stock_kline(code, 250)
+        # --date 模式: 从K线取指定日收盘价(替代实时行情)
+        if getattr(args, "date", None):
+            k_filtered = [r for r in k if r["date"] <= trade_date]
+            if k_filtered:
+                q["price"] = k_filtered[-1]["close"]
+                prev_close = k_filtered[-2]["close"] if len(k_filtered) >= 2 else None
+                if prev_close:
+                    q["chg"] = round((q["price"] / prev_close - 1) * 100, 2)
+            k = k_filtered  # K线也截取到指定日
         closes = [r["close"] for r in k]
         vols = [r.get("volume") for r in k]
         hi52 = max(closes) if len(closes) >= 60 else None
@@ -1085,6 +1111,7 @@ def main():
     ap.add_argument("--remove", action="append", help="移除标的")
     ap.add_argument("--clear", action="store_true", help="清空关注列表")
     ap.add_argument("--list", action="store_true", help="仅列出关注列表")
+    ap.add_argument("--date", help="指定交易日(YYYY-MM-DD,默认最新;用于回补历史复盘)")
     ap.add_argument("--no-publish", action="store_true", help="只生成md+图表, 不发飞书")
     ap.add_argument("--publish", help="发布指定日期(YYYY-MM-DD)的已生成报告")
     args = ap.parse_args()
