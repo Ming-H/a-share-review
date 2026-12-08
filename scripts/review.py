@@ -56,7 +56,7 @@ PASS_LINE = 40.0  # 静水增速线(E1预警用)
 # 程序性公告: 只列出不解读(标题党噪音, watch_radar 实测经验)
 ANN_ROUTINE = ("董事会决议", "监事会", "股东大会", "年度报告", "季度报告", "半年度报告",
                "摘要", "更正", "补充公告", "独立董事", "审计委员会", "召开", "投票",
-               "网上说明会", "公司章程", "取消", "延期", "工商变更", "募集资金存放",
+               "网上说明会", "公司章程", "取消", "延期", "募集资金存放",
                "专项意见", "中介机构", "持续督导")
 # 关键公告: 下载 PDF 供 Claude 解读
 ANN_KEY = ("业绩预告", "业绩快报", "预增", "预减", "预亏", "扭亏", "重大合同", "中标",
@@ -65,7 +65,9 @@ ANN_KEY = ("业绩预告", "业绩快报", "预增", "预减", "预亏", "扭亏
            "可转债", "分红", "派息", "股权激励", "收购", "出售", "转让", "投资协议",
            "战略合作", "重大事项", "停产", "事故", "诉讼", "仲裁", "冻结", "业绩修正",
            # v3.6 通用渠道扩展: 调研纪要与说明会从"程序性"升级为关键公告(下PDF解读)
-           "投资者关系活动记录", "业绩说明会", "路演")
+           "投资者关系活动记录", "业绩说明会", "路演",
+           # v4.2: 证券简称变更/工商变更升级为关键(重组里程碑)
+           "证券简称变更", "完成工商变更")
 ANN_PDF_CAP = 6   # 单日最多下 PDF 解读的公告数(防素材包爆炸)
 
 
@@ -303,7 +305,7 @@ def build(args):
     # ===== 1.0 隔夜全球市场(v3.7 晨跑模式: 美股收盘×持仓β) =====
     og = data.overnight_global()
     if og:
-        lines += ["### 1.0 隔夜全球市场（美股收盘 × 持仓β）", "",
+        lines += ["### 1.0 隔夜全球市场（美股最近收盘 × 持仓β）", "",
                   "| 指标 | 收盘 | 涨跌 | β映射 |",
                   "|---|---:|---:|---|"]
         for x in og:
@@ -319,10 +321,16 @@ def build(args):
         lines.append("| %s | %s | %s |" % (
             x["name"], fmt(x["close"]), ("%+.2f%%" % x["chg"]) if x["chg"] is not None else "—"))
     br_txt = ("涨%d家 / 跌%d家 / 平%d家" % (br["up"], br["down"], br["flat"])) if br else "未获取"
-    m_txt = "M短线: %s(上证MA5 %s vs MA20 %s, 创业板MA5 %s vs MA20 %s)" % (
-        "多头" if (msh or {}).get("trend") == "多头" else "空头",
-        (msh or {}).get("ma5"), (msh or {}).get("ma20"),
-        (mcyb or {}).get("ma5"), (mcyb or {}).get("ma20")) if msh else "M判定未获取"
+    ma5_s = (msh or {}).get("ma5"); ma20_s = (msh or {}).get("ma20")
+    close_s = ov[0]["close"] if ov else None
+    if msh and close_s and ma5_s and ma20_s:
+        ma_align = "多头排列" if ma5_s > ma20_s else "空头排列"
+        px_pos = ("现价>MA5" if close_s > ma5_s else
+                  "现价踩MA20⚠" if abs(close_s - ma20_s) / ma20_s < 0.003 else
+                  "现价<MA5⚠")
+        m_txt = "M短线: %s·%s(MA5 %s | MA20 %s | 收%s)" % (ma_align, px_pos, ma5_s, ma20_s, close_s)
+    else:
+        m_txt = "M判定未获取"
     if (msh or {}).get("ma250"):
         m_txt += " | 年线β: %s(收盘%s vs MA250 %s)" % (
             "on" if msh.get("beta") == "on" else "off", fmt(sh_rows[-1]["close"], "%.0f"), msh["ma250"])
@@ -332,7 +340,8 @@ def build(args):
     if amt_delta is not None:
         amt_txt += "（较昨日%+d亿）" % amt_delta
     if amt5:
-        amt_txt += "，%s(5日均量{:,.0f}亿)".format(round(amt5)) % amt_state
+        pct5 = round((total_amt / amt5 - 1) * 100, 1) if amt5 else 0
+        amt_txt += "，{}5日均({:,.0f}亿,偏差{:+.1f}%)".format(amt_state, round(amt5), pct5)
     lines += ["", amt_txt + " | " + br_txt + " | " + m_txt, ""]
     if len(amt_series) >= 5 and sh_rows:
         n = min(len(amt_series), 10)
@@ -359,7 +368,9 @@ def build(args):
         for r in rows[:5]:
             streak = flow_streak(hist + [{"flows": fl}], r["name"], sign) if hist else 1
             tag = "·连续%d日" % streak if streak >= 2 else ""
-            out.append("%s(%+.1f亿, %+.1f%%%s)" % (r["name"], r["amount"], r.get("pct") or 0, tag))
+            p = r.get("pct")
+            pct_s = ("%+.1f%%" % p) if p is not None and abs(p) > 0.005 else ""
+            out.append("%s(%+.1f亿%s%s)" % (r["name"], r["amount"], (", "+pct_s) if pct_s else "", tag))
         return "、".join(out)
     lines += ["### 1.2 资金主线", "",
               "**主力净流入**：" + (flow_txt(fl["inflow"], 1) or "未获取"), "",
@@ -523,11 +534,11 @@ def build(args):
             conv = round((trig / q["price"] - 1) * 100, 1) if (trig and q.get("price")) else None
             tail = ("｜触发位还需 +%s%%" % conv) if conv is not None else ""
         lines += ["### %s（%s）%s" % (q.get("name") or s.get("name") or code, code, group_tag), "",
-                  "现价 **%s**（%s%%）｜换手 %s%%｜市值 %s亿｜PE %s｜主力净流入 **%s万**" % (
+                  "现价 **%s**（%s%%）｜换手 %s%%｜市值 %s亿｜PE %s｜主力净流入 **%s**" % (
                       fmt(q.get("price")), fmt(q.get("chg"), "%+.2f"), fmt(q.get("turnover_pct")),
                       "{:,}".format(q["mktcap_yi"]) if q.get("mktcap_yi") else "—",
                       fmt(q.get("pe_ttm"), "%.1f"),
-                      ("{:+,.0f}".format(q["main_inflow_wan"]).replace(",", "")) if q.get("main_inflow_wan") is not None else "—"),
+                      ("%+.0f万" % q["main_inflow_wan"]) if q.get("main_inflow_wan") not in (None, 0) else "—"),
                   "距一年新高 **%s%%**%s｜右侧触发位(20日高) %.2f%s" % (
                       off52 if off52 is not None else "—", tail, trig or 0,
                       " ←已进入触发区" if (trig and q.get("price") and q["price"] >= trig * 0.995) else "")]
@@ -677,7 +688,7 @@ def build(args):
         except Exception:
             _news = []
         if _news:
-            lines += ["", "**" + _name + " 信息面(见闻搜索):**", ""]
+            lines += ["", "**" + _name + "·见闻**", ""]
             for n in _news[:4]:
                 lines.append("- (%s) %s" % ((n.get("time") or "")[:10], n["title"][:70]))
 
@@ -780,7 +791,7 @@ def build(args):
     # 昨日观察回检(机检部分)
     checks = _recheck_yesterday(prev, batch, sh_rows, msh)
     if prev or checks:
-        lines += ["## 五、昨日观察回检", ""]
+        lines += ["## 第四部分 · 昨日观察回检", ""]
         for c in checks:
             lines.append("- %s：**%s**（昨日说「%s」）" % (c["desc"], c["result"], c["quote"]))
         yw = None
@@ -797,7 +808,10 @@ def build(args):
     if degraded:
         lines += ["---", "**本次数据降级项**：%s（不影响主流程, 次日重跑可恢复）" % "；".join(degraded), ""]
 
-    md = "\n".join(lines)
+    SUMMARY = ["## 📋 30秒摘要", "", "⟦CLAUDE: ①定性 ②最大信号 ③持仓状态 ④明日关键——4行⟧", "", "---", ""]
+    md = "\n".join(SUMMARY + lines)
+    # 30秒摘要占位(v4.2, Claude润色段回填)
+
     md_path = os.path.join(outdir, "review.md")
     open(md_path, "w").write(md)
 
