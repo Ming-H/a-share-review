@@ -1235,11 +1235,14 @@ def overnight_global():
     push2 https 间歇重置(2026-11-19实测) → https→http→91镜像 三级轮询。"""
     secids = ",".join(x[0] for x in OVERNIGHT_REGISTRY)
     q = "secids=%s&fields=f2,f3,f12,f13,f14&ut=fa5fd1943c7b386f172d6893dbfba10b" % secids
+    # v4.3.1修复: push2ulist.np 全球指数接口拒绝带Referer的请求(RemoteDisconnected)
+    # → 传入纯净的 User-Agent header(不带 Referer)
+    _hdr = {"User-Agent": "Mozilla/5.0"}
     for url in ("https://push2.eastmoney.com/api/qt/ulist.np/get?" + q,
                 "http://push2.eastmoney.com/api/qt/ulist.np/get?" + q,
                 "https://91.push2.eastmoney.com/api/qt/ulist.np/get?" + q):
         try:
-            d = _get(url, retries=1)
+            d = _get(url, headers=_hdr, retries=1)
             diff = (d.get("data") or {}).get("diff")
             if diff:
                 return _parse_overnight(diff)
