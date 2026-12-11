@@ -1098,6 +1098,34 @@ def irm_qa_recent(name, code, days=7, limit=5):
         return []
 
 
+def earnings_gain_momentum(n=20):
+    """披露后涨幅Top20·无业绩门槛(v4.4): 问财1次, 三季报披露股票按区间涨跌幅排序。
+    → [{code, name, chg_pct, yoy_pct}] 或 []。与1.4(>40%增长筛)互补——捕捉无业绩支撑的高涨幅标的。"""
+    import datetime as _dt
+    _end = _dt.date.today().strftime("%Y%m%d")
+    _start = "20261001"  # 三季报披露季起点(10月1日)
+    q = ("2026年三季报披露的股票 按区间涨跌幅[%s-%s]从高到低排序 "
+         "单季度归母净利润同比增长率" % (_start, _end))
+    out = []
+    for r in _wencai(q, n + 10):
+        name = _pick(r, "股票简称") or ""
+        if not name or "ST" in name.upper() or name.startswith("退"):
+            continue
+        code = str(_pick(r, "股票代码") or "").split(".")[0]
+        chg = None
+        for k in r:
+            if k.startswith("涨跌幅[") and isinstance(r[k], (int, float)):
+                chg = round(float(r[k]), 1); break
+        yoy = _pick(r, "单季度归母净利润同比增长率", "单季度_归母净利润同比增长率")
+        try:
+            yoy_v = round(float(yoy), 1) if yoy else None
+        except (TypeError, ValueError):
+            yoy_v = None
+        if chg is not None and len(out) < n:
+            out.append({"code": code, "name": name, "chg_pct": chg, "yoy_pct": yoy_v})
+    return out
+
+
 def hibor_reports_recent(name, days=7):
     """hibor研报(近N日, v4.3替代东财): [{title, broker, date, rating, web_url}]。
     调 hibor-research CLI(慧博终端, 含摘要模式以获取链接)。

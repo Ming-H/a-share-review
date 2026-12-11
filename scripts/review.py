@@ -471,7 +471,38 @@ def build(args):
         lines += ["(财报高增榜未获取: %s)" % emom_msg, ""]
         degraded.append("财报高增榜(%s)" % emom_msg[:24])
 
-    # ===== 1.5 行业高频指标(v3.6: 通用指标注册表, 配置驱动不绑个人持仓) =====
+    # ===== 1.5 披露后涨幅Top20·无业绩门槛(v4.4, 2026-12-11) =====
+    # 与1.4互补: 1.4看"高增→涨幅"(基本面驱动), 本节看"涨幅→业绩"(市场驱动)
+    # 交集=双驱动★, 差集=纯题材/预期先行
+    try:
+        eg = data.earnings_gain_momentum(20)
+    except Exception:
+        eg = []
+    if eg:
+        _14codes = {t["code"] for t in (emom or {}).get("rows", []) or []}
+        lines += ["### 1.5 披露后涨幅Top20（无业绩门槛 × 市场选择）", "",
+                  "> 口径: 三季报披露的股票, 按10月以来区间涨跌幅排序(不限增速) — "
+                  "看市场实际在奖励谁; ★=同时入选1.4高增榜(双驱动:业绩+涨幅)", "",
+                  "| 标的 | 披露后涨幅 | 单季归母同比 | 驱动 |",
+                  "|---|---:|---:|---|"]
+        for t in eg:
+            dual = t["code"] in _14codes
+            yoy_s = ("%+.0f%%" % t["yoy_pct"]) if t.get("yoy_pct") is not None else "--"
+            if dual:
+                drv = "★双驱动"
+            elif t.get("yoy_pct") is not None and t["yoy_pct"] > 40:
+                drv = "✅有业绩(未入1.4)"
+            elif t.get("yoy_pct") is not None and t["yoy_pct"] > 0:
+                drv = "⚠业绩偏弱(+%d%%)" % t["yoy_pct"]
+            else:
+                drv = "❌无业绩/亏损"
+            lines.append("| %s(%s) | **%+.1f%%** | %s | %s |" % (
+                t["name"], t["code"], t["chg_pct"], yoy_s, drv))
+        lines += [""]
+    else:
+        lines += ["### 1.5 披露后涨幅Top20（未获取）", ""]
+
+    # ===== 1.6 行业高频指标(v3.6: 通用指标注册表, 配置驱动不绑个人持仓) =====
     try:
         inds = data.industry_indicators()
     except Exception:
