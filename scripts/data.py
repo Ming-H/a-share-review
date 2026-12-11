@@ -1241,6 +1241,47 @@ OVERNIGHT_REGISTRY = [
 ]
 
 
+def _overnight_tencent():
+    """腾讯美股兜底(v4.4.1): push2三级全挂时, 用腾讯拉核心三指数。
+    → [{label, price, chg_pct, beta}](可能不足7条) 或 []。"""
+    codes = [("usDJI", "道琼斯", "全球风险偏好"),
+             ("usIXIC", "纳斯达克", "科技主线β"),
+             ("usINX", "标普500", "全球基调")]
+    qs = ",".join(c for c, _, _ in codes)
+    try:
+        raw = _get_tencent_raw(qs)
+        if not raw:
+            return []
+        out = []
+        for line in raw.split(";"):
+            if "=" not in line or '"' not in line:
+                continue
+            sym = line.split("=")[0].replace("v_", "").strip()
+            f = line.split('"')[1].split("~")
+            if len(f) < 33 or not f[3]:
+                continue
+            for code, label, beta in codes:
+                if sym == code:
+                    try:
+                        price = float(f[3])
+                        chg = float(f[32]) if f[32] else None
+                        out.append({"label": label, "price": round(price, 2),
+                                    "chg_pct": chg, "beta": beta})
+                    except (ValueError, IndexError):
+                        pass
+        return out
+    except Exception:
+        return []
+
+
+def _get_tencent_raw(symbols):
+    """腾讯行情原始数据(GBK)."""
+    url = "https://qt.gtimg.cn/q=%s" % symbols
+    req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
+    with urllib.request.urlopen(req, timeout=10) as resp:
+        return resp.read().decode("gbk", "ignore")
+
+
 def _parse_overnight(diff):
     """ulist diff → [{label, price, chg_pct, beta}](纯函数, 可离线单测)。
     key = f13(市场).f12(代码); 价格/涨跌幅 ×100 还原; 缺符号跳过。"""
@@ -1276,4 +1317,5 @@ def overnight_global():
                 return _parse_overnight(diff)
         except Exception:
             continue
-    return []
+    # v4.4.1: push2三级全挂 → 腾讯兜底(核心三指数)
+    return _overnight_tencent()
